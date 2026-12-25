@@ -12,6 +12,12 @@ const isAppleVideoEngine = /iPad|iPhone|iPod/.test(navigator.userAgent)
   || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
   || (/safari/i.test(navigator.userAgent) && !/chrome|chromium|android|edg|opr|firefox/i.test(navigator.userAgent));
 const useHlsCompatible = nativeHls && isAppleVideoEngine;
+const unsupportedVideoCodecs = new Set([
+  "mpeg1video", "mpeg2video", "mpeg4", "msmpeg4v1", "msmpeg4v2", "msmpeg4v3",
+  "wmv1", "wmv2", "wmv3", "vc1", "prores", "mjpeg", "dvvideo", "flv1",
+  "h263", "rv10", "rv20", "rv30", "rv40", "ffv1", "rawvideo",
+]);
+let playAttempt = 0;
 const libraryApi = imageMode ? "/api/images" : "/api";
 const mediaName = imageMode ? "图片" : "视频";
 const feedTitle = mediaName + "流";
@@ -726,13 +732,13 @@ function playbackMessage(message) {
   $("#play-message p").textContent = message;
   $("#play-message").hidden = !message;
 }
-async function play(node, allowMute = true) {
-  if (!node || node !== video) return;
+async function play(node, allowMute = true, attempt = playAttempt) {
+  if (!node || node !== video || attempt !== playAttempt) return;
   const session = playbackEvents;
   try {
     await node.play();
   } catch (error) {
-    if (session.signal.aborted) return;
+    if (session.signal.aborted || attempt !== playAttempt) return;
     if (error.name === "NotSupportedError") {
       node.dispatchEvent(new Event("flow-unsupported"));
       return;
@@ -742,7 +748,7 @@ async function play(node, allowMute = true) {
       node.muted = true;
       autoMuted = true;
       $("#unmute-banner").hidden = false;
-      return play(node, false);
+      return play(node, false, attempt);
     }
     playbackMessage("播放已暂停");
   }
@@ -750,6 +756,7 @@ async function play(node, allowMute = true) {
 function startCompatible(position, autoplay = true, mode = compatiblePlayback || "1") {
   const clampedPos = validDuration(sourceDuration) && position >= Math.max(0, sourceDuration - 0.5)
     ? 0 : Math.max(0, Number.isFinite(position) ? position : 0);
+  const attempt = ++playAttempt;
   compatiblePlayback = mode;
   streamStart = clampedPos;
   pendingSeek = 0;
@@ -760,7 +767,7 @@ function startCompatible(position, autoplay = true, mode = compatiblePlayback ||
   if (clampedPos > 0) params.set("start", clampedPos.toFixed(3));
   video.src = base + "?" + params;
   video.load();
-  if (autoplay) play(video);
+  if (autoplay) play(video, true, attempt);
 }
 function missingAudio(node, codec) {
   if (node.webkitAudioDecodedByteCount > 0) return false;
@@ -838,6 +845,7 @@ function showVideo(item, position = 0, autoplay = true) {
   if (active?.id !== item.id) setVideoZoom(100);
   $("#zoom-setting").hidden = false;
   active = item;
+  const initialAttempt = ++playAttempt;
   pendingSeek = position;
   streamStart = 0;
   compatiblePlayback = false;
@@ -866,7 +874,8 @@ function showVideo(item, position = 0, autoplay = true) {
   showLoading();
   let audioCodec = null;
   let audioCheckFrom = null;
-  let hasVideoTrack = true;
+  let hasVideoTrack = null;
+  let autoLooping = false;
   let retriedFull = false;
   let retryTimer = 0;
   let decodeTimer = 0;
@@ -923,7 +932,7 @@ function showVideo(item, position = 0, autoplay = true) {
   }
 
   function armDecodeWatch() {
-    if (!hasVideoTrack || firstFrameShown || document.hidden || node.paused || node.seeking
+    if (hasVideoTrack === false || firstFrameShown || document.hidden || node.paused || node.seeking
         || node.readyState < 1 || compatiblePlayback === "full") {
       clearDecodeWatch();
       return;
@@ -932,7 +941,7 @@ function showVideo(item, position = 0, autoplay = true) {
     const delay = compatiblePlayback ? 6000 : 3000;
     decodeTimer = setTimeout(() => {
       decodeTimer = 0;
-      if (signal.aborted || node !== video || !hasVideoTrack || firstFrameShown
+      if (signal.aborted || node !== video || hasVideoTrack === false || firstFrameShown
           || document.hidden || node.paused || node.seeking || node.readyState < 1) return;
       escalateCompatible("blackscreen", true);
     }, delay);
@@ -947,6 +956,8 @@ function showVideo(item, position = 0, autoplay = true) {
       updateTransport();
       if (!hasVideoTrack) {
         clearDecodeWatch();
+      } else if (!compatiblePlayback && !firstFrameShown && info.video && unsupportedVideoCodecs.has(info.video)) {
+        escalateCompatible("decode", true);
       } else if (!compatiblePlayback && node.readyState >= 2 && node.videoWidth === 0 && node.videoHeight === 0) {
         escalateCompatible("blackscreen", true);
       }
@@ -983,8 +994,10 @@ function showVideo(item, position = 0, autoplay = true) {
   }, { signal });
   node.addEventListener("seeked", () => {
     if (node !== video) return;
+    const wasLoop = autoLooping;
+    autoLooping = false;
     pendingSeek = 0;
-    checkFrom = null;
+    if (!wasLoop) checkFrom = null;
     audioCheckFrom = null;
     savePlayback();
   }, { signal });
@@ -992,7 +1005,9 @@ function showVideo(item, position = 0, autoplay = true) {
     clearDecodeWatch();
     savePlayback();
   }, { signal });
-  node.addEventListener("seeking", clearDecodeWatch, { signal });
+  node.addEventListener("seeking", () => {
+    if (!autoLooping) clearDecodeWatch();
+  }, { signal });
   if (node.requestVideoFrameCallback) {
     let frame = null;
     const cancelFrame = () => { if (frame !== null) node.cancelVideoFrameCallback(frame); frame = null; };
@@ -1002,6 +1017,7 @@ function showVideo(item, position = 0, autoplay = true) {
       frame = node.requestVideoFrameCallback(() => {
         frame = null;
         firstFrameShown = true;
+        retriedFull = false;
         clearDecodeWatch();
       });
     };
@@ -1027,9 +1043,10 @@ function showVideo(item, position = 0, autoplay = true) {
     node.addEventListener(name, () => {
       if (!node.requestVideoFrameCallback && node.videoWidth > 0 && node.readyState >= 2) {
         firstFrameShown = true;
+        retriedFull = false;
         clearDecodeWatch();
       }
-      if (hasVideoTrack && !compatiblePlayback && node.videoWidth === 0 && node.videoHeight === 0) {
+      if (hasVideoTrack === true && !compatiblePlayback && node.videoWidth === 0 && node.videoHeight === 0) {
         escalateCompatible("blackscreen", true);
         return;
       }
@@ -1041,6 +1058,7 @@ function showVideo(item, position = 0, autoplay = true) {
     if (performance.now() - lastPlaybackSave >= 3000) savePlayback();
     if (!node.requestVideoFrameCallback && node.videoWidth > 0 && node.readyState >= 2) {
       firstFrameShown = true;
+      retriedFull = false;
       clearDecodeWatch();
     }
     if (!compatiblePlayback && audioCodec && !node.paused && !node.muted && !node.seeking && node.readyState >= 2) {
@@ -1051,7 +1069,7 @@ function showVideo(item, position = 0, autoplay = true) {
       }
     }
     armDecodeWatch();
-    if (!hasVideoTrack || firstFrameShown) return;
+    if (hasVideoTrack === false || firstFrameShown) return;
     if (document.hidden || node.paused || node.seeking || node.readyState < 2) {
       checkFrom = null;
       return;
@@ -1078,11 +1096,13 @@ function showVideo(item, position = 0, autoplay = true) {
       return;
     }
     if (compatiblePlayback) return startCompatible(0);
+    autoLooping = true;
     node.currentTime = 0;
     play(node);
   }, { signal });
   updateTransport();
-  if (ffmpeg && ["AVI", "TS"].includes(item.format)) {
+  const directCompatibleFormats = useHlsCompatible ? ["AVI", "TS", "MKV"] : ["AVI", "TS"];
+  if (ffmpeg && directCompatibleFormats.includes(item.format)) {
     startCompatible(position, autoplay, "1");
     return;
   }
@@ -1091,7 +1111,7 @@ function showVideo(item, position = 0, autoplay = true) {
   if (node.error) onError();
   else {
     restoreTime();
-    if (autoplay) play(node);
+    if (autoplay) play(node, true, initialAttempt);
   }
 }
 function clockTime(seconds) {

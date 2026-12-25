@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
 
 from flow.api import Handler
 from flow.library import Library
-from flow.media import media_tool
+from flow.media import media_tool, primary_audio_stream, primary_video_stream
 
 FFMPEG = media_tool("ffmpeg")
 FFPROBE = media_tool("ffprobe")
@@ -36,11 +36,14 @@ def run_ffmpeg(*args):
     )
 
 
-def probe_bytes(data):
+def probe_bytes(data, extra_entries=""):
+    entries = "stream=codec_type,codec_name,width,height,level,pix_fmt,field_order,nb_read_frames,start_time"
+    if extra_entries:
+        entries += ":" + extra_entries
     result = subprocess.run(
         [
             FFPROBE, "-v", "error",
-            "-show_entries", "stream=codec_type,codec_name,width,height,pix_fmt,field_order,nb_read_frames,start_time",
+            "-show_entries", entries,
             "-count_frames", "-of", "json", "-i", "pipe:0",
         ],
         input=data,
@@ -186,6 +189,33 @@ def playback_env():
             str(media / "normal.mp4"),
         )
 
+        # 9. Ultra-high-resolution > 3840 clip (4096x2160)
+        run_ffmpeg(
+            "-f", "lavfi", "-i", "color=blue:s=4096x2160:d=0.4:r=10",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+            str(media / "uhd_4096.mp4"),
+        )
+
+        # 10. Mid-stream resolution change TS (320x240 -> 640x480)
+        part1 = base / "part1.ts"
+        part2 = base / "part2.ts"
+        run_ffmpeg(
+            "-f", "lavfi", "-i", "testsrc=d=1.5:s=320x240:r=25",
+            "-f", "lavfi", "-i", "sine=f=440:d=1.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-f", "mpegts", str(part1),
+        )
+        run_ffmpeg(
+            "-f", "lavfi", "-i", "testsrc=d=1.5:s=640x480:r=25",
+            "-f", "lavfi", "-i", "sine=f=880:d=1.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-f", "mpegts", str(part2),
+        )
+        (media / "res_change.ts").write_bytes(part1.read_bytes() + part2.read_bytes())
+
+        # 11. Corrupt non-media garbage .mp4
+        (media / "garbage.mp4").write_bytes(b"\xde\xad\xbe\xef" * 1024)
+
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             server.library = Library(data, [media])
             server.image_library = Library(data, [media], images=True)
@@ -202,7 +232,7 @@ def playback_env():
                 )
                 with urllib.request.urlopen(req) as resp:
                     assert resp.status == 200
-                videos = wait_for_videos(base_url, 14)
+                videos = wait_for_videos(base_url, 17)
                 yield base_url, videos, server.library.transcoder
             finally:
                 server.library.transcoder.close()
@@ -424,3 +454,108 @@ def test_static_frontend_served(playback_env):
     assert "text/javascript" in headers.get_content_type()
     assert b"useHlsCompatible" in body
     assert b"escalateCompatible" in body
+    assert b"unsupportedVideoCodecs" in body
+    assert b"playAttempt" in body
+
+
+def test_hls_hevc_audio_mode_transcodes_to_h264(playback_env):
+    base_url, videos, transcoder = playback_env
+    hevc_id = videos["hevc_ac3.mkv"]
+    status, headers, body = http_request(f"{base_url}/media/{hevc_id}/hls.m3u8?compatible=audio&sid=safari_hevc")
+    assert status == 200
+    assert "application/vnd.apple.mpegurl" in headers.get_content_type()
+    playlist = body.decode("utf-8")
+    match = re.search(rf"/media/{hevc_id}/hls/([0-9a-f]{{16}})/(seg\d{{5}}\.ts)", playlist)
+    assert match
+    token, seg = match.group(1), match.group(2)
+    try:
+        status, _, seg_bytes = http_request(f"{base_url}/media/{hevc_id}/hls/{token}/{seg}")
+        assert status == 200
+        streams = probe_bytes(seg_bytes)
+        v = next(s for s in streams if s["codec_type"] == "video")
+        a = next(s for s in streams if s["codec_type"] == "audio")
+        assert v["codec_name"] == "h264"
+        assert a["codec_name"] == "aac"
+    finally:
+        transcoder._cancel_sid("safari_hevc")
+
+
+def test_ultra_high_res_capped_to_4k_level51(playback_env):
+    base_url, videos, _ = playback_env
+    vid = videos["uhd_4096.mp4"]
+    for mode in ("1", "full"):
+        status, _, data = http_request(f"{base_url}/media/{vid}?compatible={mode}&sid=uhd")
+        assert status == 200
+        assert b"moof" in data
+        streams = probe_bytes(data)
+        v = next(s for s in streams if s["codec_type"] == "video")
+        assert v["width"] <= 3840
+        assert v["height"] <= 3840
+        assert v["level"] <= 51
+        assert v["pix_fmt"] == "yuv420p"
+
+
+def test_mid_stream_resolution_change_ts(playback_env):
+    base_url, videos, _ = playback_env
+    vid = videos["res_change.ts"]
+    status, _, data = http_request(f"{base_url}/media/{vid}?compatible=full&sid=reschg")
+    assert status == 200
+    assert b"moof" in data
+    pr = subprocess.run(
+        [FFPROBE, "-v", "error", "-show_entries", "frame=width,height", "-of", "csv=p=0", "-i", "pipe:0"],
+        input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    )
+    dims = {line.strip().rstrip(",") for line in pr.stdout.decode().splitlines() if line.strip()}
+    assert len(dims) == 1
+
+
+def test_primary_stream_skips_ghost_streams():
+    video_streams = [
+        {"index": 0, "codec_type": "video", "codec_name": "none", "width": 0, "height": 0, "disposition": {"default": 1}},
+        {"index": 1, "codec_type": "video", "codec_name": "h264", "width": 0, "height": 0, "disposition": {"default": 1}},
+        {"index": 2, "codec_type": "video", "codec_name": "mjpeg", "width": 100, "height": 100, "disposition": {"attached_pic": 1}},
+        {"index": 3, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080, "disposition": {"default": 0}},
+    ]
+    assert primary_video_stream(video_streams)["index"] == 3
+
+    audio_streams = [
+        {"index": 0, "codec_type": "audio", "codec_name": "none", "channels": 0, "disposition": {"default": 1}},
+        {"index": 1, "codec_type": "audio", "codec_name": "ac3", "channels": 0, "disposition": {"default": 1}},
+        {"index": 2, "codec_type": "audio", "codec_name": "aac", "channels": 2, "disposition": {"default": 0}},
+    ]
+    assert primary_audio_stream(audio_streams)["index"] == 2
+
+
+def test_corrupt_non_media_mp4_returns_502_promptly(playback_env):
+    base_url, videos, transcoder = playback_env
+    vid = videos["garbage.mp4"]
+    status, _, body = http_request(f"{base_url}/media/{vid}/info")
+    assert status == 200
+    info = json.loads(body)
+    assert info["video"] is None
+    assert info["audio"] is None
+
+    start = time.monotonic()
+    status, _, _ = http_request(f"{base_url}/media/{vid}?compatible=1&sid=garbage")
+    elapsed = time.monotonic() - start
+    assert status == 502
+    assert elapsed < 5.0
+    assert transcoder.slots._value == 4
+
+
+def test_hls_idle_reaper_cleans_up_expired_session(playback_env):
+    base_url, videos, transcoder = playback_env
+    vid = videos["hevc_ac3.mkv"]
+    status, _, body = http_request(f"{base_url}/media/{vid}/hls.m3u8?compatible=1&sid=idle_test")
+    assert status == 200
+    match = re.search(rf"/media/{vid}/hls/([0-9a-f]{{16}})/", body.decode("utf-8"))
+    assert match
+    token = match.group(1)
+    session = transcoder._hls_by_token[token]
+    session_dir = Path(session.temp_dir.name)
+    assert session_dir.exists()
+
+    session.last_access = time.monotonic() - 120.0
+    transcoder._cleanup_idle_hls(max_idle=90.0)
+    assert token not in transcoder._hls_by_token
+    assert not session_dir.exists()

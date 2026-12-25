@@ -21,6 +21,8 @@ from . import APP_DIR, FORMATS, RequestError
 
 FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,asf,ogg,mxf"
 STILL_IMAGE_CODECS = {"mjpeg", "png", "bmp", "webp", "gif", "tiff"}
+INVALID_CODECS = {None, "", "none"}
+SCALE_FILTER = "scale='trunc(iw*min(1,3840/max(iw,ih))/2)*2':'trunc(ih*min(1,3840/max(iw,ih))/2)*2'"
 SAFE_H264_PROFILES = {None, "", "Constrained Baseline", "Baseline", "Main", "High"}
 SAFE_H264_FIELD_ORDERS = {None, "", "progressive", "unknown"}
 INTERLACED_FIELD_ORDERS = {"tt", "bb", "tb", "bt"}
@@ -41,6 +43,7 @@ def primary_video_stream(streams):
     return min(
         candidates,
         key=lambda s: (
+            s.get("codec_name") in INVALID_CODECS or (s.get("width") or 0) <= 0 or (s.get("height") or 0) <= 0,
             s.get("codec_name") in STILL_IMAGE_CODECS,
             not s.get("disposition", {}).get("default"),
             s.get("index", 0),
@@ -54,7 +57,11 @@ def primary_audio_stream(streams):
         return {}
     return min(
         candidates,
-        key=lambda s: (not s.get("disposition", {}).get("default"), s.get("index", 0)),
+        key=lambda s: (
+            s.get("codec_name") in INVALID_CODECS or (s.get("channels") or 0) <= 0,
+            not s.get("disposition", {}).get("default"),
+            s.get("index", 0),
+        ),
     )
 
 
@@ -62,6 +69,7 @@ def primary_audio_stream(streams):
 def probe_streams(ffprobe, path, modified_ns, size):
     result = subprocess.run(
         [ffprobe, "-v", "quiet", "-protocol_whitelist", "file,pipe", "-format_whitelist", FORMAT_WHITELIST,
+         "-probesize", "10M", "-analyzeduration", "10M",
          "-show_entries",
          "format=format_name,duration:stream=index,codec_type,codec_name,profile,level,pix_fmt,field_order,channels,sample_rate,width,height:stream_tags=language,title:stream_disposition=default,attached_pic",
          "-of", "json", str(path)], stdout=subprocess.PIPE, timeout=12, check=True,
@@ -258,6 +266,7 @@ class Transcoder:
         self._sessions = {}
         self._hls_by_key = {}
         self._hls_by_token = {}
+        self._reaper_running = False
         atexit.register(self.close)
 
     def close(self):
@@ -287,6 +296,22 @@ class Transcoder:
                         self._hls_by_key.pop(session.key, None)
         for session in expired:
             session.close()
+
+    def _ensure_hls_reaper(self):
+        with self._lock:
+            if self._reaper_running or not self._hls_by_token:
+                return
+            self._reaper_running = True
+        threading.Thread(target=self._hls_reaper_loop, daemon=True).start()
+
+    def _hls_reaper_loop(self):
+        while True:
+            time.sleep(15.0)
+            self._cleanup_idle_hls()
+            with self._lock:
+                if not self._hls_by_token:
+                    self._reaper_running = False
+                    return
 
     def _cancel_sid(self, sid, keep_hls_key=None):
         if not sid:
@@ -340,14 +365,23 @@ class Transcoder:
 
     def _video_codec_args(self, video, fmt_names, mode, start, hls):
         is_avi = "avi" in fmt_names
+        codec_name = video.get("codec_name")
+        # ffprobe reports H.264 level as 10x (5.1 -> 51) and HEVC level as 30x (5.1 -> 153).
+        max_level = 153 if codec_name == "hevc" else 51
+        within_browser_caps = (
+            (video.get("level") or 0) <= max_level
+            and (video.get("width") or 0) <= 3840
+            and (video.get("height") or 0) <= 3840
+        )
         copy_video = False
-        if mode == "audio" and not is_avi and video.get("codec_name") in ("hevc", "h264"):
+        audio_copy_codecs = ("h264",) if hls else ("hevc", "h264")
+        if mode == "audio" and not is_avi and within_browser_caps and codec_name in audio_copy_codecs:
             copy_video = True
             args = ["-c:v", "copy"]
-            if video["codec_name"] == "hevc" and not hls:
+            if codec_name == "hevc" and not hls:
                 args += ["-tag:v", "hvc1"]
-        elif (mode == "1" and not start and not is_avi
-              and video.get("codec_name") == "h264"
+        elif (mode == "1" and not start and not is_avi and within_browser_caps
+              and codec_name == "h264"
               and video.get("pix_fmt") in ("yuv420p", "yuvj420p")
               and video.get("profile") in SAFE_H264_PROFILES
               and video.get("field_order") in SAFE_H264_FIELD_ORDERS):
@@ -355,7 +389,7 @@ class Transcoder:
             args = ["-c:v", "copy"]
         else:
             interlaced = video.get("field_order") in INTERLACED_FIELD_ORDERS
-            vf = "yadif=0:-1:1,scale=trunc(iw/2)*2:trunc(ih/2)*2" if interlaced else "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            vf = f"yadif=0:-1:1,{SCALE_FILTER}" if interlaced else SCALE_FILTER
             args = ["-vf", vf, "-c:v", "libx264", "-pix_fmt", "yuv420p",
                     "-threads", "2", "-preset", "veryfast", "-g", "30"]
             if hls:
@@ -422,8 +456,10 @@ class Transcoder:
         command = [
             self.ffmpeg, "-nostdin", "-loglevel", "error",
             "-protocol_whitelist", "file,pipe", "-format_whitelist", FORMAT_WHITELIST,
-            "-fflags", "+genpts", "-threads", "2", *seek, "-i", str(path),
-            *video_map, *audio_map, *video_args, *audio_args,
+            "-fflags", "+genpts+discardcorrupt", "-probesize", "10M", "-analyzeduration", "10M",
+            "-threads", "2", *seek, "-i", str(path),
+            *video_map, *audio_map, "-dn", "-sn", "-map_chapters", "-1",
+            *video_args, *audio_args,
             "-max_muxing_queue_size", "1024", "-avoid_negative_ts", "make_zero",
         ]
         if hls:
@@ -472,6 +508,7 @@ class Transcoder:
             request.end_headers()
             return
 
+        self._cleanup_idle_hls()
         sid = _normalize_sid(sid)
         if sid:
             self._cancel_sid(sid)
@@ -517,15 +554,43 @@ class Transcoder:
                 preflight = bytearray()
                 stdout_fd = proc.stdout.fileno()
                 ready = False
+                preflight_done = threading.Event()
+                preflight_aborted = threading.Event()
+
+                def watch_preflight():
+                    deadline = time.monotonic() + 25.0
+                    while not preflight_done.is_set():
+                        if cancelled.is_set() or _client_closed(request.connection):
+                            cancelled.set()
+                            if proc.poll() is None:
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
+                            return
+                        if time.monotonic() >= deadline:
+                            preflight_aborted.set()
+                            if proc.poll() is None:
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
+                            return
+                        preflight_done.wait(0.2)
+
+                watcher = threading.Thread(target=watch_preflight, daemon=True)
+                watcher.start()
                 try:
                     while not cancelled.is_set():
                         chunk = os.read(stdout_fd, 32768)
                         if not chunk:
                             break
                         preflight.extend(chunk)
-                        if b"moof" in preflight or len(preflight) >= 131072:
+                        if b"moof" in preflight or len(preflight) >= 524288:
                             ready = True
                             break
+                    preflight_done.set()
+                    watcher.join(timeout=0.3)
                     if cancelled.is_set():
                         return
                     if ready:
@@ -541,6 +606,8 @@ class Transcoder:
                             request.wfile.write(chunk)
                         return
                 finally:
+                    preflight_done.set()
+                    watcher.join(timeout=0.3)
                     current_proc[0] = None
                     try:
                         proc.stdout.close()
@@ -552,6 +619,8 @@ class Transcoder:
                 if cancelled.is_set():
                     return
                 err_text = get_err()
+                if preflight_aborted.is_set():
+                    err_text = f"预检超时 (25s) {err_text}".strip()
                 print(f"[Flow] 转码尝试失败 ({label}) {path.name}: {err_text}", file=sys.stderr, flush=True)
 
             if not cancelled.is_set():
@@ -651,6 +720,7 @@ class Transcoder:
                         self._hls_by_token.pop(old_session.token, None)
                     self._hls_by_key[key] = session
                     self._hls_by_token[token] = session
+                self._ensure_hls_reaper()
                 threading.Thread(target=session.watch, daemon=True).start()
                 if old_session:
                     old_session.close()
