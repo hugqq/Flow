@@ -4,7 +4,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
 from . import APP_DIR, RequestError
-from .media import stream_file, subtitle_page
+from .media import primary_audio_stream, primary_video_stream, stream_file, subtitle_page
 
 
 WEB_TYPES = {"/": "text/html", "/app.js": "text/javascript", "/style.css": "text/css"}
@@ -43,20 +43,35 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(payload)
 
+    def end_headers(self):
+        self._headers_sent = True
+        super().end_headers()
+
     def handle_request(self):
+        self._headers_sent = False
         try:
             self.route()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             return
         except RequestError as error:
+            if self._headers_sent:
+                return
             self.reply(error.status, {"error": str(error)})
         except (ValueError, OverflowError, RecursionError):
+            if self._headers_sent:
+                return
             self.reply(400, {"error": "请求参数无效"})
         except PermissionError:
+            if self._headers_sent:
+                return
             self.reply(403, {"error": "服务没有读取此目录或文件的权限"})
         except FileNotFoundError:
+            if self._headers_sent:
+                return
             self.reply(404, {"error": "文件或目录已不存在"})
         except Exception:
+            if self._headers_sent:
+                return
             self.reply(500, {"error": "操作失败，请稍后重试"})
 
     do_GET = do_HEAD = do_POST = handle_request
@@ -106,12 +121,36 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, subtitle_page(path, self.library.transcoder, max(0, int(query.get("at", 0)))))
         elif match := re.fullmatch(r"/media/(\d+)/info", url.path):
             info = self.library.transcoder.info(self.library.media_path(int(match[1])))
-            audio = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), {})
-            return self.reply(200, {"audio": audio.get("codec_name"), "duration": info.get("format", {}).get("duration")})
+            streams = info.get("streams", [])
+            video = primary_video_stream(streams)
+            audio = primary_audio_stream(streams)
+            return self.reply(200, {
+                "audio": audio.get("codec_name"),
+                "video": video.get("codec_name"),
+                "has_video": bool(video) if streams else True,
+                "duration": info.get("format", {}).get("duration"),
+            })
+        elif match := re.fullmatch(r"/media/(\d+)/hls\.m3u8", url.path):
+            video_id = int(match[1])
+            path = self.library.media_path(video_id)
+            mode = query.get("compatible", "1")
+            if mode not in ("1", "audio", "full"):
+                raise RequestError("请求参数无效")
+            return self.library.transcoder.hls_playlist(
+                self, video_id, path, float(query.get("start", 0)),
+                mode=mode, sid=query.get("sid", ""),
+            )
+        elif match := re.fullmatch(r"/media/(\d+)/hls/([0-9a-f]{16})/(seg\d{5}\.ts)", url.path):
+            video_id = int(match[1])
+            self.library.media_path(video_id)
+            return self.library.transcoder.hls_segment(self, video_id, match[2], match[3])
         elif match := re.fullmatch(r"/media/(\d+)", url.path):
             path = self.library.media_path(int(match[1]))
-            if query.get("compatible") in ("1", "audio"):
-                return self.library.transcoder.stream(self, path, float(query.get("start", 0)), query["compatible"] == "audio")
+            if query.get("compatible") in ("1", "audio", "full"):
+                return self.library.transcoder.stream(
+                    self, path, float(query.get("start", 0)),
+                    mode=query["compatible"], sid=query.get("sid", ""),
+                )
             return stream_file(self, path)
         elif url.path in WEB_TYPES:
             path = WEB_DIR / (url.path[1:] or "index.html")

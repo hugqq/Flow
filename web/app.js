@@ -5,6 +5,13 @@ const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 const stage = $("#stage");
 const screenEl = $("#screen");
 const imageMode = new URLSearchParams(location.search).get("mode") === "images";
+const clientId = (globalThis.crypto?.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2)))
+  .replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16);
+const nativeHls = Boolean(document.createElement("video").canPlayType("application/vnd.apple.mpegurl"));
+const isAppleVideoEngine = /iPad|iPhone|iPod/.test(navigator.userAgent)
+  || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  || (/safari/i.test(navigator.userAgent) && !/chrome|chromium|android|edg|opr|firefox/i.test(navigator.userAgent));
+const useHlsCompatible = nativeHls && isAppleVideoEngine;
 const libraryApi = imageMode ? "/api/images" : "/api";
 const mediaName = imageMode ? "图片" : "视频";
 const feedTitle = mediaName + "流";
@@ -725,7 +732,12 @@ async function play(node, allowMute = true) {
   try {
     await node.play();
   } catch (error) {
-    if (session.signal.aborted || error.name !== "NotAllowedError") return;
+    if (session.signal.aborted) return;
+    if (error.name === "NotSupportedError") {
+      node.dispatchEvent(new Event("flow-unsupported"));
+      return;
+    }
+    if (error.name !== "NotAllowedError") return;
     if (allowMute && !node.muted) {
       node.muted = true;
       autoMuted = true;
@@ -736,19 +748,27 @@ async function play(node, allowMute = true) {
   }
 }
 function startCompatible(position, autoplay = true, mode = compatiblePlayback || "1") {
+  const clampedPos = validDuration(sourceDuration) && position >= Math.max(0, sourceDuration - 0.5)
+    ? 0 : Math.max(0, Number.isFinite(position) ? position : 0);
   compatiblePlayback = mode;
-  streamStart = position;
+  streamStart = clampedPos;
   pendingSeek = 0;
   renderVideoMeta();
   showLoading();
-  video.src = "/media/" + active.id + "?compatible=" + mode + (position ? "&start=" + position.toFixed(3) : "");
+  const base = useHlsCompatible ? ("/media/" + active.id + "/hls.m3u8") : ("/media/" + active.id);
+  const params = new URLSearchParams({ compatible: mode, sid: clientId });
+  if (clampedPos > 0) params.set("start", clampedPos.toFixed(3));
+  video.src = base + "?" + params;
+  video.load();
   if (autoplay) play(video);
 }
 function missingAudio(node, codec) {
   if (node.webkitAudioDecodedByteCount > 0) return false;
   if (node.audioTracks?.length === 0) return true;
-  const mp4Codec = { ac3: "ac-3", eac3: "ec-3", dts: "dtsc", truehd: "mlpa" }[codec];
-  return mp4Codec && (node.webkitAudioDecodedByteCount === 0 || !node.canPlayType('audio/mp4; codecs="' + mp4Codec + '"'));
+  if (node.mozHasAudio === false) return true;
+  if (typeof node.webkitAudioDecodedByteCount === "number" && node.webkitAudioDecodedByteCount === 0) return true;
+  const mp4Codec = { ac3: "ac-3", eac3: "ec-3", dts: "dtsc", dca: "dtsc", truehd: "mlpa", mlp: "mlpa" }[codec];
+  return Boolean(mp4Codec && !node.canPlayType('audio/mp4; codecs="' + mp4Codec + '"'));
 }
 function watchPlaybackStats(node, signal) {
   const stats = $("#playback-stats");
@@ -828,8 +848,6 @@ function showVideo(item, position = 0, autoplay = true) {
   node.classList.remove("is-revealing");
   void node.offsetWidth;
   node.classList.add("is-revealing");
-  node.src = "/media/" + item.id;
-  node.load();
   node.muted = preferences.muted;
   node.defaultPlaybackRate = preferences.base;
   node.playbackRate = preferences.base;
@@ -848,12 +866,90 @@ function showVideo(item, position = 0, autoplay = true) {
   showLoading();
   let audioCodec = null;
   let audioCheckFrom = null;
+  let hasVideoTrack = true;
+  let retriedFull = false;
+  let retryTimer = 0;
+  let decodeTimer = 0;
+  let firstFrameShown = false;
+  let checkFrom = null;
+  signal.addEventListener("abort", () => {
+    clearTimeout(retryTimer);
+    clearTimeout(decodeTimer);
+  }, { once: true });
+
+  function escalateCompatible(reason, forceAutoplay = false) {
+    clearTimeout(decodeTimer);
+    clearTimeout(retryTimer);
+    decodeTimer = 0;
+    retryTimer = 0;
+    const shouldPlay = forceAutoplay || autoplay || !node.paused;
+    if (!ffmpeg) {
+      if (reason === "blackscreen") node.pause();
+      playbackMessage(reason === "blackscreen"
+        ? "暂时无法显示视频画面。"
+        : "浏览器无法解码此视频，服务端的 FFmpeg 不可用。");
+      return;
+    }
+    if (!compatiblePlayback) {
+      startCompatible(playbackPosition(), shouldPlay, reason === "decode" || reason === "blackscreen" ? "full" : "1");
+      return;
+    }
+    if (compatiblePlayback === "audio" || compatiblePlayback === "1") {
+      startCompatible(playbackPosition(), shouldPlay, "full");
+      return;
+    }
+    if (compatiblePlayback === "full") {
+      if (reason === "error" && !retriedFull) {
+        retriedFull = true;
+        showLoading();
+        retryTimer = setTimeout(() => {
+          retryTimer = 0;
+          if (!signal.aborted && node === video) startCompatible(playbackPosition(), shouldPlay, "full");
+        }, 800);
+        return;
+      }
+      if (reason === "blackscreen") {
+        node.pause();
+        playbackMessage("暂时无法显示视频画面。");
+      } else {
+        playbackMessage("视频无法播放。");
+      }
+    }
+  }
+
+  function clearDecodeWatch() {
+    clearTimeout(decodeTimer);
+    decodeTimer = 0;
+  }
+
+  function armDecodeWatch() {
+    if (!hasVideoTrack || firstFrameShown || document.hidden || node.paused || node.seeking
+        || node.readyState < 1 || compatiblePlayback === "full") {
+      clearDecodeWatch();
+      return;
+    }
+    if (decodeTimer) return;
+    const delay = compatiblePlayback ? 6000 : 3000;
+    decodeTimer = setTimeout(() => {
+      decodeTimer = 0;
+      if (signal.aborted || node !== video || !hasVideoTrack || firstFrameShown
+          || document.hidden || node.paused || node.seeking || node.readyState < 1) return;
+      escalateCompatible("blackscreen", true);
+    }, delay);
+  }
+
   if (ffmpeg) {
     api("/media/" + item.id + "/info", undefined, signal).then((info) => {
       if (signal.aborted) return;
       audioCodec = info.audio;
+      hasVideoTrack = info.has_video !== false;
       sourceDuration = Number(info.duration);
       updateTransport();
+      if (!hasVideoTrack) {
+        clearDecodeWatch();
+      } else if (!compatiblePlayback && node.readyState >= 2 && node.videoWidth === 0 && node.videoHeight === 0) {
+        escalateCompatible("blackscreen", true);
+      }
     }).catch(() => { /* 无法读取音轨信息时继续原文件播放 */ });
   }
   node.addEventListener("waiting", showLoading, { signal });
@@ -862,15 +958,17 @@ function showVideo(item, position = 0, autoplay = true) {
   });
   function onError() {
     if (node !== video || !node.error) return;
-    if (compatiblePlayback !== "1" && ffmpeg && [3, 4].includes(node.error.code)) {
-      startCompatible(playbackPosition(), autoplay || !node.paused, "1");
+    if ([2, 3, 4].includes(node.error.code)) {
+      const isDirectDecode = !compatiblePlayback && node.error.code === 3 && item.format === "MP4";
+      escalateCompatible(isDirectDecode ? "decode" : "error");
       return;
     }
-    playbackMessage(!ffmpeg && [3, 4].includes(node.error.code)
-      ? "浏览器无法解码此视频，服务端的 FFmpeg 不可用。"
-      : "视频无法播放。");
+    playbackMessage("视频无法播放。");
   }
   node.addEventListener("error", onError, { signal });
+  node.addEventListener("flow-unsupported", () => {
+    if (node === video && !node.error) escalateCompatible("error");
+  }, { signal });
   function restoreTime() {
     if (node !== video || !pendingSeek || node.readyState < 1) return;
     node.currentTime = Number.isFinite(node.duration) ? Math.min(pendingSeek, node.duration) : pendingSeek;
@@ -883,7 +981,6 @@ function showVideo(item, position = 0, autoplay = true) {
       refreshGroupSeek();
     }
   }, { signal });
-  let checkFrom = null;
   node.addEventListener("seeked", () => {
     if (node !== video) return;
     pendingSeek = 0;
@@ -891,21 +988,61 @@ function showVideo(item, position = 0, autoplay = true) {
     audioCheckFrom = null;
     savePlayback();
   }, { signal });
-  node.addEventListener("pause", savePlayback, { signal });
-  let firstFrameShown = false;
+  node.addEventListener("pause", () => {
+    clearDecodeWatch();
+    savePlayback();
+  }, { signal });
+  node.addEventListener("seeking", clearDecodeWatch, { signal });
   if (node.requestVideoFrameCallback) {
     let frame = null;
-    const cancelFrame = () => { if (frame !== null) node.cancelVideoFrameCallback(frame); };
-    node.addEventListener("loadedmetadata", () => {
+    const cancelFrame = () => { if (frame !== null) node.cancelVideoFrameCallback(frame); frame = null; };
+    const watchFrame = () => {
       cancelFrame();
       firstFrameShown = false;
-      frame = node.requestVideoFrameCallback(() => { firstFrameShown = true; });
+      frame = node.requestVideoFrameCallback(() => {
+        frame = null;
+        firstFrameShown = true;
+        clearDecodeWatch();
+      });
+    };
+    node.addEventListener("loadstart", () => {
+      cancelFrame();
+      firstFrameShown = false;
+      clearDecodeWatch();
     }, { signal });
+    node.addEventListener("loadedmetadata", watchFrame, { signal });
     signal.addEventListener("abort", cancelFrame, { once: true });
+  } else {
+    node.addEventListener("loadstart", () => {
+      firstFrameShown = false;
+      clearDecodeWatch();
+    }, { signal });
   }
-  document.addEventListener("visibilitychange", () => { checkFrom = null; }, { signal });
+  document.addEventListener("visibilitychange", () => {
+    checkFrom = null;
+    if (document.hidden) clearDecodeWatch();
+    else armDecodeWatch();
+  }, { signal });
+  ["loadeddata", "canplay"].forEach((name) => {
+    node.addEventListener(name, () => {
+      if (!node.requestVideoFrameCallback && node.videoWidth > 0 && node.readyState >= 2) {
+        firstFrameShown = true;
+        clearDecodeWatch();
+      }
+      if (hasVideoTrack && !compatiblePlayback && node.videoWidth === 0 && node.videoHeight === 0) {
+        escalateCompatible("blackscreen", true);
+        return;
+      }
+      armDecodeWatch();
+    }, { signal });
+  });
+  node.addEventListener("loadedmetadata", armDecodeWatch, { signal });
   node.addEventListener("timeupdate", () => {
     if (performance.now() - lastPlaybackSave >= 3000) savePlayback();
+    if (!node.requestVideoFrameCallback && node.videoWidth > 0 && node.readyState >= 2) {
+      firstFrameShown = true;
+      clearDecodeWatch();
+    }
     if (!compatiblePlayback && audioCodec && !node.paused && !node.muted && !node.seeking && node.readyState >= 2) {
       if (audioCheckFrom === null || node.currentTime < audioCheckFrom) audioCheckFrom = node.currentTime;
       if (node.currentTime - audioCheckFrom >= 2 && missingAudio(node, audioCodec)) {
@@ -913,7 +1050,8 @@ function showVideo(item, position = 0, autoplay = true) {
         return;
       }
     }
-    if (firstFrameShown || (!node.requestVideoFrameCallback && node.videoWidth > 0)) return;
+    armDecodeWatch();
+    if (!hasVideoTrack || firstFrameShown) return;
     if (document.hidden || node.paused || node.seeking || node.readyState < 2) {
       checkFrom = null;
       return;
@@ -921,16 +1059,12 @@ function showVideo(item, position = 0, autoplay = true) {
     if (checkFrom === null || node.currentTime < checkFrom) checkFrom = node.currentTime;
     if (node.currentTime - checkFrom < 2) return;
     checkFrom = null;
-    if (ffmpeg && compatiblePlayback !== "1") {
-      startCompatible(playbackPosition(), true, "1");
-    } else {
-      node.pause();
-      playbackMessage("暂时无法显示视频画面。");
-    }
+    escalateCompatible("blackscreen", true);
   }, { signal });
   node.addEventListener("playing", () => {
     checkFrom = node.currentTime;
     playbackMessage("");
+    armDecodeWatch();
   }, { signal });
   ["play", "pause", "volumechange", "loadedmetadata", "durationchange", "timeupdate"].forEach((name) => {
     node.addEventListener(name, updateTransport, { signal });
@@ -948,6 +1082,12 @@ function showVideo(item, position = 0, autoplay = true) {
     play(node);
   }, { signal });
   updateTransport();
+  if (ffmpeg && ["AVI", "TS"].includes(item.format)) {
+    startCompatible(position, autoplay, "1");
+    return;
+  }
+  node.src = "/media/" + item.id;
+  node.load();
   if (node.error) onError();
   else {
     restoreTime();
